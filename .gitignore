@@ -1,0 +1,21 @@
+# 依存パッケージ
+node_modules/
+
+# ダウンロード済みクライアント・ライブラリペア（巨大）
+data/
+data_*/
+
+# 解析結果ファイル（再生成可能）
+result/
+result_*/
+
+# 入力 CSV（データセット）
+*.csv
+
+# ビルド成果物
+dist/
+*.js.map
+
+# OS・エディタ
+.DS_Store
+.env
