@@ -31,7 +31,7 @@ export class WorkerPool<T, R> {
 
   private spawn(): void {
     // tsx の require フック等を worker にも引き継ぐため execArgv を明示的に渡す
-    const w = new Worker(this.file, { execArgv: [...process.execArgv] });
+    const w = new Worker(this.file, { execArgv: [...process.execArgv], workerData: { _workerFile: this.file } });
 
     w.on('message', (result: R) => {
       const cb = this.pending.get(w);
@@ -40,7 +40,8 @@ export class WorkerPool<T, R> {
       this.drain();
     });
 
-    w.on('error', (err) => {
+    w.on('error', (err: Error) => {
+      process.stderr.write(`[POOL-WORKER-ERROR] ${err.stack ?? err.message}\n`);
       const cb = this.pending.get(w);
       if (cb) { this.pending.delete(w); cb.reject(err); }
       this.remove(w);
@@ -52,6 +53,7 @@ export class WorkerPool<T, R> {
       if (this.pending.has(w)) {
         const cb = this.pending.get(w)!;
         this.pending.delete(w);
+        process.stderr.write(`[POOL-WORKER-EXIT] pending task rejected (exit code ${code})\n`);
         cb.reject(new Error(`Worker が予期せず終了 (exit code ${code})`));
       }
       this.remove(w);

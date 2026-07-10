@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { execSync } from 'child_process';
-import { isMainThread, parentPort } from 'worker_threads';
+import { isMainThread, parentPort, workerData } from 'worker_threads';
 import { WorkerPool, DEFAULT_CONCURRENCY } from './utils/pool';
 
 // ---- 型 ----
@@ -78,15 +78,28 @@ export function makePairId(row: CsvRow): string {
   return `${pkg}__${row.L__version}__${owner}_${repo}`;
 }
 
-// ---- npm バージョン履歴から旧バージョンを特定 ----
+// ---- npm バージョン履歴から旧バージョンを特定（ディスクキャッシュ付き）----
 
-export async function findPreviousVersion(pkg: string, newVersion: string): Promise<string> {
+async function fetchNpmTime(pkg: string, cacheDir: string): Promise<Record<string, string>> {
+  const cacheFile = path.join(cacheDir, `${encodeURIComponent(pkg)}.json`);
+  if (fs.existsSync(cacheFile)) {
+    try { return JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch {}
+  }
+
   const url = `https://registry.npmjs.org/${encodeURIComponent(pkg)}`;
   const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
   if (!res.ok) throw new Error(`npm registry returned ${res.status} for ${pkg}`);
 
   const data = await res.json() as { time?: Record<string, string> };
   const time = data.time ?? {};
+
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(cacheFile, JSON.stringify(time));
+  return time;
+}
+
+export async function findPreviousVersion(pkg: string, newVersion: string, cacheDir: string): Promise<string> {
+  const time = await fetchNpmTime(pkg, cacheDir);
 
   if (!time[newVersion]) throw new Error(`${pkg}@${newVersion} not found in registry`);
   const newTime = new Date(time[newVersion]).getTime();
@@ -166,7 +179,8 @@ export async function fetchPair(row: CsvRow, dataDir: string): Promise<PairResul
   try {
     // 旧バージョン特定
     console.log(`  Finding previous version for ${row.L__npm_pkg}@${row.L__version} ...`);
-    const oldVersion = await findPreviousVersion(row.L__npm_pkg, row.L__version);
+    const npmCacheDir = path.join(dataDir, '_npm_cache');
+    const oldVersion = await findPreviousVersion(row.L__npm_pkg, row.L__version, npmCacheDir);
     console.log(`  Previous version: ${oldVersion}`);
 
     // ライブラリ新バージョン
@@ -269,9 +283,9 @@ async function main(options: { limit?: number; concurrency?: number } = {}): Pro
 }
 
 // ---- ワーカーモード ----
-if (!isMainThread) {
+if (!isMainThread && workerData?._workerFile === __filename) {
   parentPort!.on('message', async (task: { row: CsvRow; dataDir: string } | null) => {
-    if (task === null) { process.exit(0); return; }
+    if (task === null) { process.exit(0); }
     try {
       const result = await fetchPair(task.row, task.dataDir);
       parentPort!.postMessage(result);

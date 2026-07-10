@@ -1,7 +1,7 @@
 import { Project, SyntaxKind, SourceFile } from 'ts-morph';
 import * as path from 'path';
 import * as fs from 'fs';
-import { isMainThread, parentPort } from 'worker_threads';
+import { isMainThread, parentPort, workerData } from 'worker_threads';
 import { WorkerPool, DEFAULT_CONCURRENCY } from './utils/pool';
 
 // ---- 型定義 ----
@@ -576,7 +576,7 @@ async function runBatch(dataDir: string, maxDepth: number, options: {
 }
 
 // ---- ワーカーモード ----
-if (!isMainThread) {
+if (!isMainThread && workerData?._workerFile === __filename) {
   parentPort!.on('message', (task: { pairId: string; dataDir: string; maxDepth: number } | null) => {
     if (task === null) { process.exit(0); }
     const { pairId, dataDir, maxDepth } = task;

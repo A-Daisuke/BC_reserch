@@ -19,7 +19,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { isMainThread, parentPort } from 'worker_threads';
+import { isMainThread, parentPort, workerData } from 'worker_threads';
 import { WorkerPool, DEFAULT_CONCURRENCY } from './utils/pool';
 
 import { parseCsv, makePairId, fetchPair, type CsvRow } from './fetch';
@@ -32,7 +32,7 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 // ---- 大容量ディレクトリの削除 ----
 
-function cleanupLargeFiles(pairDir: string): void {
+export function cleanupLargeFiles(pairDir: string): void {
   for (const sub of ['lib_new', 'lib_old', 'client']) {
     const p = path.join(pairDir, sub);
     if (fs.existsSync(p)) {
@@ -44,7 +44,7 @@ function cleanupLargeFiles(pairDir: string): void {
 // ---- 完全処理済みか判定 ----
 // true → skip (dynamic.json 存在、または途中ステップで終端と確定済み)
 
-function isFullyProcessed(pairDir: string): boolean {
+export function isFullyProcessed(pairDir: string): boolean {
   if (fs.existsSync(path.join(pairDir, 'dynamic.json'))) return true;
 
   const diffPath = path.join(pairDir, 'diff.json');
@@ -247,7 +247,7 @@ async function processPair(row: CsvRow, runsN: number, dataDir: string): Promise
 // ---- ワーカーモード ----
 // ワーカーは 1ペア分の processPair を実行して結果を返す
 
-if (!isMainThread) {
+if (!isMainThread && workerData?._workerFile === __filename) {
   parentPort!.on('message', async (task: { row: CsvRow; runsN: number; dataDir: string } | null) => {
     if (task === null) { process.exit(0); }
     const { row, runsN, dataDir } = task!;
@@ -337,6 +337,6 @@ async function main(): Promise<void> {
   console.log(`  npx tsx src/dynamic.ts`);
 }
 
-if (require.main === module) {
+if (isMainThread && require.main === module) {
   main().catch(err => { console.error(err); process.exit(1); });
 }

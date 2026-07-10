@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
 import { performance } from 'perf_hooks';
-import { isMainThread, parentPort } from 'worker_threads';
+import { isMainThread, parentPort, workerData } from 'worker_threads';
 import { WorkerPool, DEFAULT_CONCURRENCY } from './utils/pool';
 
 // ---- 判定パラメータ ----
@@ -1092,7 +1092,7 @@ async function runBatch(options: { pkgFilter?: Set<string>; force?: boolean; run
 }
 
 // ---- ワーカーモード ----
-if (!isMainThread) {
+if (!isMainThread && workerData?._workerFile === __filename) {
   parentPort!.on('message', (task: { entry: DiffEntry; dataDir: string; runsN: number } | null) => {
     if (task === null) { process.exit(0); }
     const { entry, dataDir, runsN } = task!;
