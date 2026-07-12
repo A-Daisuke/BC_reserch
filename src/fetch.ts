@@ -116,50 +116,73 @@ export async function findPreviousVersion(pkg: string, newVersion: string, cache
   return candidates[0][0];
 }
 
-// ---- npm pack + 展開 ----
+// ---- npm pack + 展開（共有キャッシュ付き）----
+// data/_lib_cache/{pkg}/{version}/ に一度だけ展開し、各ペアへはコピーする。
+// 同一バージョンが何十ペアあってもダウンロードは1回で済む。
 
-function fetchNpmPackage(pkg: string, version: string, outDir: string): void {
-  // 既に取得済みか確認(package.json の存在をシグナルとする)
+function fetchNpmPackage(pkg: string, version: string, outDir: string, libCacheDir: string): void {
   if (fs.existsSync(path.join(outDir, 'package.json'))) {
     console.log(`    [skip] ${pkg}@${version} already extracted`);
     return;
   }
-  fs.mkdirSync(outDir, { recursive: true });
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-pack-'));
-  try {
-    // npm pack の出力(tarball ファイル名)を取得
-    const output = execSync(
-      `npm pack "${pkg}@${version}" --pack-destination "${tmpDir}" --json`,
-      { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 120_000 }
-    );
-    const packed = JSON.parse(output) as Array<{ filename: string }>;
-    const tarball = path.join(tmpDir, packed[0].filename);
-    execSync(`tar -xzf "${tarball}" -C "${outDir}" --strip-components=1`, { timeout: 30_000 });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  const pkgCacheDir = path.join(libCacheDir, encodeURIComponent(pkg), version);
+
+  if (!fs.existsSync(path.join(pkgCacheDir, 'package.json'))) {
+    // キャッシュ未作成 → ダウンロードして一時ディレクトリに展開後、アトミックにリネーム
+    const tmpExtract = `${pkgCacheDir}.tmp.${process.pid}`;
+    fs.mkdirSync(tmpExtract, { recursive: true });
+    const tmpPack = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-pack-'));
+    try {
+      const output = execSync(
+        `npm pack "${pkg}@${version}" --pack-destination "${tmpPack}" --json`,
+        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 120_000 },
+      );
+      const packed = JSON.parse(output) as Array<{ filename: string }>;
+      const tarball = path.join(tmpPack, packed[0].filename);
+      execSync(`tar -xzf "${tarball}" -C "${tmpExtract}" --strip-components=1`, { timeout: 30_000 });
+    } finally {
+      fs.rmSync(tmpPack, { recursive: true, force: true });
+    }
+    try {
+      fs.renameSync(tmpExtract, pkgCacheDir);
+    } catch {
+      // 別ワーカーが先にキャッシュを作った場合は一時ディレクトリを捨てて既存を使う
+      fs.rmSync(tmpExtract, { recursive: true, force: true });
+    }
   }
+
+  // キャッシュ → outDir へコピー
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.cpSync(pkgCacheDir, outDir, { recursive: true });
 }
 
 // ---- git clone + checkout ----
+// git clone --depth 1 は最新コミットしか取得しないため特定コミットの checkout に失敗する。
+// init + fetch <commitId> で対象コミットのみを取得する方式を使う。
 
 function fetchGitClient(nameWithOwner: string, commitId: string, outDir: string): void {
-  // 既に取得済みか確認
+  const url = `https://github.com/${nameWithOwner}.git`;
+
   if (fs.existsSync(path.join(outDir, '.git'))) {
     console.log(`    [skip] ${nameWithOwner} already cloned`);
-    // checkout だけ確認
-    const current = execSync(`git -C "${outDir}" rev-parse HEAD`, { encoding: 'utf8', timeout: 10_000 }).trim();
-    if (!current.startsWith(commitId.slice(0, 8))) {
-      execSync(`git -C "${outDir}" checkout ${commitId}`, { stdio: 'pipe', timeout: 30_000 });
-    }
-    return;
+    // 既に正しいコミットなら何もしない
+    try {
+      const current = execSync(
+        `git -C "${outDir}" rev-parse HEAD`,
+        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 10_000 },
+      ).trim();
+      if (current === commitId || current.startsWith(commitId.slice(0, 8))) return;
+    } catch { /* HEAD がまだない場合はフォールスルー */ }
+  } else {
+    fs.mkdirSync(outDir, { recursive: true });
+    execSync(`git -C "${outDir}" init`, { stdio: 'pipe', timeout: 10_000 });
+    execSync(`git -C "${outDir}" remote add origin "${url}"`, { stdio: 'pipe', timeout: 10_000 });
   }
 
-  const url = `https://github.com/${nameWithOwner}.git`;
-  fs.mkdirSync(outDir, { recursive: true });
-
-  execSync(`git clone --depth 1 "${url}" "${outDir}"`, { stdio: 'pipe', timeout: 180_000 });
-  execSync(`git -C "${outDir}" checkout ${commitId}`, { stdio: 'pipe', timeout: 30_000 });
+  // 指定コミットのみを fetch して checkout（full clone 不要・GitHub でサポート済み）
+  execSync(`git -C "${outDir}" fetch --depth 1 origin "${commitId}"`, { stdio: 'pipe', timeout: 180_000 });
+  execSync(`git -C "${outDir}" checkout FETCH_HEAD`, { stdio: 'pipe', timeout: 30_000 });
 }
 
 // ---- 1ペア処理 ----
@@ -184,12 +207,13 @@ export async function fetchPair(row: CsvRow, dataDir: string): Promise<PairResul
     console.log(`  Previous version: ${oldVersion}`);
 
     // ライブラリ新バージョン
+    const libCacheDir = path.join(dataDir, '_lib_cache');
     console.log(`  npm pack lib_new: ${row.L__npm_pkg}@${row.L__version}`);
-    fetchNpmPackage(row.L__npm_pkg, row.L__version, path.join(pairDir, 'lib_new'));
+    fetchNpmPackage(row.L__npm_pkg, row.L__version, path.join(pairDir, 'lib_new'), libCacheDir);
 
     // ライブラリ旧バージョン
     console.log(`  npm pack lib_old: ${row.L__npm_pkg}@${oldVersion}`);
-    fetchNpmPackage(row.L__npm_pkg, oldVersion, path.join(pairDir, 'lib_old'));
+    fetchNpmPackage(row.L__npm_pkg, oldVersion, path.join(pairDir, 'lib_old'), libCacheDir);
 
     // クライアント
     console.log(`  git clone client: ${row.S__nameWithOwner}@${row.S__commit_id.slice(0, 8)}`);

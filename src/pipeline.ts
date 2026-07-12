@@ -71,9 +71,21 @@ export function isFullyProcessed(pairDir: string): boolean {
     } catch {}
   }
 
-  // fetch 失敗済み: meta.json がなく error.json がある → 再試行しない
+  // fetch 失敗済み: meta.json がなく error.json がある場合
+  // ネットワーク起因の一時エラーは再試行する。git/npm の永続エラーはスキップ。
   if (!fs.existsSync(path.join(pairDir, 'meta.json')) &&
-       fs.existsSync(path.join(pairDir, 'error.json'))) return true;
+       fs.existsSync(path.join(pairDir, 'error.json'))) {
+    try {
+      const { error } = JSON.parse(fs.readFileSync(path.join(pairDir, 'error.json'), 'utf8'));
+      if (typeof error === 'string' && (
+        error.includes('fetch failed') ||
+        error.includes('ECONNRESET') ||
+        error.includes('ETIMEDOUT') ||
+        error.includes('ENOTFOUND')
+      )) return false; // 一時エラー → 再試行
+    } catch {}
+    return true; // 永続エラー（git/npm）→ スキップ
+  }
 
   return false;
 }
