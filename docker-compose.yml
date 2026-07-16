@@ -1,6 +1,11 @@
 services:
   pipeline:
-    build: .
+    build:
+      context: .
+      args:
+        UID: ${UID}
+        GID: ${GID}
+        USERNAME: ${USERNAME}
     volumes:
       - ./data:/app/data
       - ./result:/app/result
@@ -10,7 +15,12 @@ services:
     command: ["npx", "tsx", "src/pipeline.ts", "--concurrency", "3"]
 
   analyze:
-    build: .
+    build:
+      context: .
+      args:
+        UID: ${UID}
+        GID: ${GID}
+        USERNAME: ${USERNAME}
     volumes:
       - ./data:/app/data
       - ./result:/app/result
@@ -18,7 +28,12 @@ services:
     profiles: ["tools"]
 
   test:
-    build: .
+    build:
+      context: .
+      args:
+        UID: ${UID}
+        GID: ${GID}
+        USERNAME: ${USERNAME}
     volumes:
       - ./test:/app/test
       - ./src:/app/src

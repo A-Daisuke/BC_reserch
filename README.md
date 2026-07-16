@@ -18,14 +18,22 @@ fetch → step1(静的解析) → step2(シグネチャ差分) → step3(本体�
 
 ## 前提
 
+### ローカル実行
+
 | 必要なもの | 確認コマンド |
 |---|---|
-| Node.js 18+ | `node -v` |
+| Node.js 22+ | `node -v` |
 | npm | `npm -v` |
 | git | `git --version` |
 
 ```bash
 npm install
+```
+
+### Docker 実行
+
+```bash
+docker compose build
 ```
 
 ---
@@ -45,6 +53,8 @@ npm install
 │   └── utils/
 │       └── pool.ts      # worker_threads ベースの並列実行プール
 ├── test/                # Vitest によるユニットテスト
+├── Dockerfile
+├── docker-compose.yml
 ├── data/                # 処理済みペアのデータ（gitignore）
 ├── result/              # 集計結果 JSON（gitignore）
 ├── test_result.csv      # メインの入力 CSV（gitignore）
@@ -56,7 +66,7 @@ npm install
 ```
 data/
 ├── _npm_cache/              # npm registry レスポンスのキャッシュ（再利用）
-│   └── meow.json
+├── _lib_cache/              # npm pack 結果のキャッシュ（再利用）
 └── {pkg}__{version}__{owner}_{repo}/   # ペアID
     ├── meta.json            # フェッチ完了フラグ・バージョン情報
     ├── analysis.json        # step1 結果（到達可能関数一覧）
@@ -72,8 +82,14 @@ data/
 
 ### 1. パイプライン実行（全ステップ）
 
+**ローカル:**
 ```bash
 npx tsx src/pipeline.ts --concurrency 3
+```
+
+**Docker:**
+```bash
+docker compose up pipeline
 ```
 
 `data/` にペアごとの結果 JSON が蓄積されます。処理済みペアはスキップされるので、途中で止めても再実行で続きから再開できます。
@@ -86,6 +102,7 @@ npx tsx src/pipeline.ts --concurrency 3
 | `--limit N` | 先頭 N 件のみ処理（動作確認用） | 全件 |
 | `--pkg pkg1,pkg2` | パッケージ名でフィルタ | 全パッケージ |
 | `--runs N` | 動的解析の実行回数 | 3 |
+| `--force` | 処理済みペアを含めて最初からやり直す | - |
 | `--csv path` | 入力 CSV を指定 | `test_result.csv` |
 | `--data-dir path` | データ保存先 | `data/` |
 | `--result-dir path` | 集計結果保存先 | `result/` |
@@ -111,6 +128,14 @@ npx tsx src/analyzer.ts --data
 npx tsx src/signature.ts
 npx tsx src/diff.ts
 npx tsx src/dynamic.ts
+```
+
+Docker の場合:
+```bash
+docker compose run --rm pipeline npx tsx src/analyzer.ts --data
+docker compose run --rm pipeline npx tsx src/signature.ts
+docker compose run --rm pipeline npx tsx src/diff.ts
+docker compose run --rm pipeline npx tsx src/dynamic.ts
 ```
 
 ### 4. CSV エクスポート（任意）
@@ -156,10 +181,24 @@ step1 で検出した関数の **引数型・返値型の変化** を新旧バ�
 
 クライアントのテストスイートを新旧ライブラリそれぞれで実行し、テスト結果と実行時間を比較します。
 
+ライブラリ関数を実際に呼び出すテストのみを対象に絞り込んで実行します（discovery warmup）。
+
 出力: `dynamic.json`
-```json
-{ "testRegressed": true, "breakageLayer": "test", "status": "ok" }
-```
+
+**breakageLayer の分類：**
+
+| 値 | 意味 |
+|---|---|
+| `none` | 退行なし |
+| `layer2` | 戻り値が変化（意味的な破壊的変更） |
+| `layer3-time` | タイムアウト |
+| `layer3-precision` | 浮動小数点精度の変化 |
+| `layer3-memory` | OOM |
+| `pre-existing` | 旧バージョンでも失敗していた |
+| `fixed` | 新バージョンで修正された |
+| `tool-error` | ツール起因エラー（計測対象外） |
+| `runtime-error` | ランタイムエラー（TypeError 等） |
+| `unknown` | 未分類 |
 
 ---
 
@@ -188,4 +227,6 @@ npx tsx src/pipeline.ts \
 
 - `data/` は数十万件処理すると数百 GB になる可能性があります（各ペア処理後に `lib_new/`・`lib_old/`・`client/` は自動削除されます）
 - npm registry へのリクエストは `data/_npm_cache/` にキャッシュされます。同じパッケージへの重複リクエストを防ぎます
+- npm pack の結果は `data/_lib_cache/` にキャッシュされます。同一バージョンが複数ペアにまたがってもダウンロードは1回で済みます
 - `--concurrency` を上げすぎると npm registry のレートリミットに引っかかるため、3 を推奨します
+- `--force` は fetch からやり直すため git clone が再実行されます（`_lib_cache/` があれば npm ダウンロードは省略されます）
