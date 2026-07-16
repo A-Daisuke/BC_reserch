@@ -24,14 +24,17 @@ export class WorkerPool<T, R> {
 
   constructor(
     private readonly file: string,
-    private readonly concurrency: number = DEFAULT_CONCURRENCY,
+    concurrency: number = DEFAULT_CONCURRENCY,
   ) {
     for (let i = 0; i < concurrency; i++) this.spawn();
   }
 
   private spawn(): void {
-    // tsx の require フック等を worker にも引き継ぐため execArgv を明示的に渡す
-    const w = new Worker(this.file, { execArgv: [...process.execArgv], workerData: { _workerFile: this.file } });
+    // Node.js 22 では process.execArgv に tsx フックが含まれないため明示的に指定する
+    const w = new Worker(this.file, {
+      execArgv: ['--require', require.resolve('tsx/cjs')],
+      workerData: { _workerFile: this.file },
+    });
 
     w.on('message', (result: R) => {
       const cb = this.pending.get(w);

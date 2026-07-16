@@ -126,12 +126,16 @@ describe('makePairId', () => {
 // ---- findPreviousVersion ----
 
 describe('findPreviousVersion', () => {
+  let tmpCacheDir: string;
+
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn());
+    tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fetch-test-cache-'));
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    fs.rmSync(tmpCacheDir, { recursive: true, force: true });
   });
 
   function mockRegistry(time: Record<string, string>, ok = true) {
@@ -148,7 +152,7 @@ describe('findPreviousVersion', () => {
       '1.1.0': '2020-06-01T00:00:00.000Z',
       '1.2.0': '2021-01-01T00:00:00.000Z',
     });
-    const prev = await findPreviousVersion('pkg', '1.2.0');
+    const prev = await findPreviousVersion('pkg', '1.2.0', tmpCacheDir);
     expect(prev).toBe('1.1.0');
   });
 
@@ -158,7 +162,7 @@ describe('findPreviousVersion', () => {
       '1.1.0-beta.1': '2020-06-01T00:00:00.000Z',
       '1.1.0': '2020-12-01T00:00:00.000Z',
     });
-    const prev = await findPreviousVersion('pkg', '1.1.0');
+    const prev = await findPreviousVersion('pkg', '1.1.0', tmpCacheDir);
     expect(prev).toBe('1.0.0');
   });
 
@@ -169,25 +173,25 @@ describe('findPreviousVersion', () => {
       '1.0.0': '2020-01-01T00:00:00.000Z',
       '1.1.0': '2021-01-01T00:00:00.000Z',
     });
-    const prev = await findPreviousVersion('pkg', '1.1.0');
+    const prev = await findPreviousVersion('pkg', '1.1.0', tmpCacheDir);
     expect(prev).toBe('1.0.0');
   });
 
   it('前バージョンが存在しない → エラー', async () => {
     mockRegistry({ '1.0.0': '2020-01-01T00:00:00.000Z' });
-    await expect(findPreviousVersion('pkg', '1.0.0'))
+    await expect(findPreviousVersion('pkg', '1.0.0', tmpCacheDir))
       .rejects.toThrow('No previous stable version');
   });
 
   it('指定バージョンがレジストリに存在しない → エラー', async () => {
     mockRegistry({ '1.0.0': '2020-01-01T00:00:00.000Z' });
-    await expect(findPreviousVersion('pkg', '2.0.0'))
+    await expect(findPreviousVersion('pkg', '2.0.0', tmpCacheDir))
       .rejects.toThrow('not found in registry');
   });
 
   it('レジストリが 4xx を返す → エラー', async () => {
     mockRegistry({}, false);
-    await expect(findPreviousVersion('pkg', '1.0.0'))
+    await expect(findPreviousVersion('pkg', '1.0.0', tmpCacheDir))
       .rejects.toThrow('npm registry returned');
   });
 
@@ -196,7 +200,7 @@ describe('findPreviousVersion', () => {
       ok: true,
       json: async () => ({}),
     });
-    await expect(findPreviousVersion('pkg', '1.0.0'))
+    await expect(findPreviousVersion('pkg', '1.0.0', tmpCacheDir))
       .rejects.toThrow('not found in registry');
   });
 
@@ -207,7 +211,7 @@ describe('findPreviousVersion', () => {
       '1.0.2': '2020-06-01T00:00:00.000Z',
       '1.1.0': '2021-01-01T00:00:00.000Z',
     });
-    const prev = await findPreviousVersion('pkg', '1.1.0');
+    const prev = await findPreviousVersion('pkg', '1.1.0', tmpCacheDir);
     // どちらか一方が返ればOK
     expect(['1.0.1', '1.0.2']).toContain(prev);
   });

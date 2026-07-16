@@ -39,7 +39,7 @@ interface CallComparison {
   ulpDiff?: number;
 }
 
-type FailureKind = 'Timeout' | 'OOM' | 'AssertionError' | 'Other';
+type FailureKind = 'Timeout' | 'OOM' | 'AssertionError' | 'ToolError' | 'Other';
 interface FailureDetail {
   kind: FailureKind;
   message?: string;
@@ -53,6 +53,8 @@ type BreakageLayer =
   | 'layer3-memory'
   | 'fixed'
   | 'pre-existing'
+  | 'tool-error'
+  | 'runtime-error'
   | 'unknown';
 
 interface RunResult {
@@ -402,7 +404,7 @@ function getTestCommand(dir: string): string | null {
 
 // ---- テストフレームワーク検出 ----
 
-type TestFramework = 'jest' | 'mocha' | 'vitest' | 'node-test' | 'unknown';
+export type TestFramework = 'jest' | 'mocha' | 'vitest' | 'node-test' | 'unknown';
 
 function detectFramework(clientDir: string): TestFramework {
   const pkgPath = path.join(clientDir, 'package.json');
@@ -479,7 +481,7 @@ for (const fname of TRACK) {
 
 // ---- フィルタ済みテストコマンド構築 ----
 
-function buildFilteredTestCmd(
+export function buildFilteredTestCmd(
   testCmd: string,
   framework: TestFramework,
   testNames: Set<string>,
@@ -593,13 +595,18 @@ function installDeps(dir: string): void {
   if (r.status !== 0) throw new Error(`npm install failed: ${r.stderr?.toString().slice(0, 200)}`);
 }
 
-// ---- ライブラリ差し替え ----
+// ---- ライブラリ差し替え（依存込みインストール）----
+// fs.cpSync でコードだけコピーする旧実装は新バージョンの追加依存を解決できない。
+// npm install {pkg}@{version} で依存ごと正しく入れ替える。
 
-function swapLibrary(clientDir: string, pkg: string, libDir: string): void {
-  const dest = path.join(clientDir, 'node_modules', pkg);
-  if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
-  fs.mkdirSync(dest, { recursive: true });
-  fs.cpSync(libDir, dest, { recursive: true });
+export function installLibraryVersion(clientDir: string, pkg: string, version: string): void {
+  const r = spawnSync(
+    'npm', ['install', `${pkg}@${version}`, '--no-save', '--prefer-offline', '--no-audit', '--no-fund', '--legacy-peer-deps'],
+    { cwd: clientDir, stdio: 'pipe', timeout: 120_000, killSignal: 'SIGKILL' },
+  );
+  if (r.status !== 0) {
+    throw new Error(`npm install ${pkg}@${version} failed: ${r.stderr?.toString().slice(0, 300)}`);
+  }
 }
 
 // ---- 失敗詳細の抽出 ----
@@ -620,6 +627,17 @@ function extractFailureDetail(
 
   const assertMatch = combined.match(/AssertionError[^:\n]*:?\s*([^\n]{0,120})/);
   if (assertMatch) return { kind: 'AssertionError', message: assertMatch[1].trim() };
+
+  // ツール起因エラー:
+  //   - dynpair- を含む → 一時ディレクトリのパスがエラーに漏れている（ツール設定の問題）
+  //   - Cannot find module で相対パスでない → npm パッケージ不在（Fix1後は大幅減のはず）
+  if (combined.includes('dynpair-')) {
+    return { kind: 'ToolError', message: 'tool tmp-dir path in output: ' + stderr.slice(0, 150) };
+  }
+  const moduleMatch = combined.match(/Cannot find module '([^']+)'/);
+  if (moduleMatch && !moduleMatch[1].startsWith('.') && !moduleMatch[1].startsWith('/')) {
+    return { kind: 'ToolError', message: `MODULE_NOT_FOUND: ${moduleMatch[1]}` };
+  }
 
   const errTypeMatch = stderr.match(/^([A-Z][A-Za-z]+Error)[:\s]/m);
   if (errTypeMatch) return { kind: 'Other', message: errTypeMatch[1] + ': ' + stderr.slice(0, 150) };
@@ -711,11 +729,10 @@ function runVersion(
   callsFile: string,
   nodeOptions: string,
   pkg: string,
-  libDir: string,
   version: string,
   runsN: number,
 ): VersionStats {
-  swapLibrary(clientDir, pkg, libDir);
+  installLibraryVersion(clientDir, pkg, version);
   runOnce(clientDir, testCmd, callsFile, nodeOptions); // warmup
   const runs: Array<{ wallMs: number; passed: number; failed: number; timedOut: boolean }> = [];
   let lastRun: RunResult | null = null;
@@ -857,31 +874,43 @@ export function classifyBreakageLayer(
   oldS: VersionStats,
   newS: VersionStats,
   comparisons: CallComparison[],
-  funcTimingDiff: FuncTimingDiff[],
+  _funcTimingDiff: FuncTimingDiff[],
 ): BreakageLayer {
   const oldPassed = oldS.failed === 0;
   const newPassed = newS.failed === 0;
 
-  if (oldPassed && newPassed)  return 'none';
+  if (oldPassed && newPassed)   return 'none';
   if (!oldPassed && !newPassed) return 'pre-existing';
   if (!oldPassed && newPassed)  return 'fixed';
 
   // oldPassed && !newPassed → 退行 → 層を判定
   const fd = newS.failureDetail;
 
+  // 真のタイムアウト・OOMは層3で確定
   if (newS.timedOut || fd?.kind === 'Timeout') return 'layer3-time';
   if (fd?.kind === 'OOM')                      return 'layer3-memory';
+
+  // ツール起因エラー: dynpair- パスの漏れ、または npm パッケージ不在
+  // 修正1（npm install）後は大幅に減るが、残ったものは「破壊」として数えない
+  if (fd?.kind === 'ToolError') return 'tool-error';
 
   const significant = comparisons.filter(c => c.comparison === 'different');
   const ulpLevel    = comparisons.filter(c => c.comparison === 'ulp-diff');
 
+  // ランタイムエラー系（TypeError等、Other）: 関数が正常完了しなかった可能性がある。
+  // 戻り値差ゼロ＝入出力等価とは言えないため layer3 には流さない。
+  // 戻り値の差が観測できた場合のみ layer2 に分類し、それ以外は runtime-error とする。
+  if (fd?.kind === 'Other') {
+    if (significant.length > 0) return 'layer2';
+    return 'runtime-error';
+  }
+
+  // AssertionError / その他の失敗: 戻り値の差で判定
   if (significant.length > 0) return 'layer2';
   if (ulpLevel.length > 0)    return 'layer3-precision';
 
-  // 戻り値が等価 → 関数時間で layer3-time / layer3-precision / unknown を振り分ける
-  if (isSignificantlySlower(funcTimingDiff))              return 'layer3-time';
-  if (fd?.kind === 'AssertionError' && ulpLevel.length > 0) return 'layer3-precision';
-
+  // 戻り値が等価で非機能的変化の証拠がない。
+  // 壁時計時間は測定ノイズが多く層3-time に使えないため消去法判定はしない。
   return 'unknown';
 }
 
@@ -916,11 +945,12 @@ export function analyzePair(entry: DiffEntry, dataDir: string, runsN: number): P
     fs.writeFileSync(instrPath, createInstrumentContent(entry.pkg, callsFile));
 
     // ESM パッケージ検出: "type":"module" がある場合は --experimental-loader を追加
-    const newPkgJson = path.join(pairDir, 'lib_new', 'package.json');
+    // installDeps 後の node_modules を参照する（lib_new/ は pipeline の cleanup で消えている場合がある）
+    const installedPkgJson = path.join(tmpClient, 'node_modules', entry.pkg, 'package.json');
     let nodeOptions = `--require ${instrPath}`;
-    if (fs.existsSync(newPkgJson)) {
+    if (fs.existsSync(installedPkgJson)) {
       try {
-        const pkgMeta = JSON.parse(fs.readFileSync(newPkgJson, 'utf8'));
+        const pkgMeta = JSON.parse(fs.readFileSync(installedPkgJson, 'utf8'));
         if (pkgMeta.type === 'module') {
           const esmLoaderPath = path.join(tmpBase, 'esm-loader.mjs');
           fs.writeFileSync(esmLoaderPath, createEsmLoaderContent(entry.pkg, callsFile));
@@ -936,7 +966,7 @@ export function analyzePair(entry: DiffEntry, dataDir: string, runsN: number): P
     if (framework !== 'unknown') {
       const trackerFile = path.join(tmpBase, 'test-tracker.js');
       fs.writeFileSync(trackerFile, createUniversalTestTrackerContent());
-      swapLibrary(tmpClient, entry.pkg, path.join(pairDir, 'lib_new'));
+      installLibraryVersion(tmpClient, entry.pkg, entry.newVersion);
       const testNames = runDiscoveryWarmup(
         tmpClient, testCmd, trackerFile, tmpBase, entry.pkg,
       );
@@ -946,9 +976,9 @@ export function analyzePair(entry: DiffEntry, dataDir: string, runsN: number): P
     }
 
     const oldStats = runVersion(tmpClient, effectiveTestCmd, callsFile, nodeOptions,
-      entry.pkg, path.join(pairDir, 'lib_old'), entry.oldVersion, runsN);
+      entry.pkg, entry.oldVersion, runsN);
     const newStats = runVersion(tmpClient, effectiveTestCmd, callsFile, nodeOptions,
-      entry.pkg, path.join(pairDir, 'lib_new'), entry.newVersion, runsN);
+      entry.pkg, entry.newVersion, runsN);
 
     const testRegressed  = oldStats.failed === 0 && newStats.failed > 0;
     const testImproved   = oldStats.failed > 0  && newStats.failed === 0;
@@ -1053,7 +1083,7 @@ async function runBatch(options: { pkgFilter?: Set<string>; force?: boolean; run
 
   const ok      = merged.filter(e => e.status === 'ok');
   const byLayer = Object.fromEntries(
-    ['none','layer2','layer3-time','layer3-precision','layer3-memory','fixed','pre-existing','unknown']
+    ['none','layer2','layer3-time','layer3-precision','layer3-memory','fixed','pre-existing','tool-error','runtime-error','unknown']
       .map(l => [l, ok.filter(e => e.breakageLayer === l).length])
   );
 

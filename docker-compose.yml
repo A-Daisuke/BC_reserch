@@ -1,0 +1,26 @@
+services:
+  pipeline:
+    build: .
+    volumes:
+      - ./data:/app/data
+      - ./result:/app/result
+      - ./test_result.csv:/app/test_result.csv:ro
+    environment:
+      - NODE_OPTIONS=--max-old-space-size=4096
+    command: ["npx", "tsx", "src/pipeline.ts", "--concurrency", "3"]
+
+  analyze:
+    build: .
+    volumes:
+      - ./data:/app/data
+      - ./result:/app/result
+    command: ["npx", "tsx", "src/analyzer.ts", "--data"]
+    profiles: ["tools"]
+
+  test:
+    build: .
+    volumes:
+      - ./test:/app/test
+      - ./src:/app/src
+    command: ["npx", "vitest", "run"]
+    profiles: ["test"]

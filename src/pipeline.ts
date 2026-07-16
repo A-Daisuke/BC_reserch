@@ -130,9 +130,16 @@ function runStep1(pairId: string, pairDir: string, meta: Record<string, unknown>
 
 // ---- 1ペアの完全処理 ----
 
-async function processPair(row: CsvRow, runsN: number, dataDir: string): Promise<'skip' | 'ok' | 'error'> {
+async function processPair(row: CsvRow, runsN: number, dataDir: string, force = false): Promise<'skip' | 'ok' | 'error'> {
   const pairId  = makePairId(row);
   const pairDir = path.join(dataDir, pairId);
+
+  if (force) {
+    for (const f of ['meta.json', 'analysis.json', 'signature.json', 'diff.json', 'dynamic.json']) {
+      try { fs.rmSync(path.join(pairDir, f)); } catch {}
+    }
+    cleanupLargeFiles(pairDir); // 中途半端に残った大容量ディレクトリも除去
+  }
 
   if (isFullyProcessed(pairDir)) {
     process.stdout.write(`[done] ${pairId}\n`);
@@ -260,11 +267,11 @@ async function processPair(row: CsvRow, runsN: number, dataDir: string): Promise
 // ワーカーは 1ペア分の processPair を実行して結果を返す
 
 if (!isMainThread && workerData?._workerFile === __filename) {
-  parentPort!.on('message', async (task: { row: CsvRow; runsN: number; dataDir: string } | null) => {
+  parentPort!.on('message', async (task: { row: CsvRow; runsN: number; dataDir: string; force?: boolean } | null) => {
     if (task === null) { process.exit(0); }
-    const { row, runsN, dataDir } = task!;
+    const { row, runsN, dataDir, force } = task!;
     try {
-      const status = await processPair(row, runsN, dataDir);
+      const status = await processPair(row, runsN, dataDir, force);
       parentPort!.postMessage({ pairId: makePairId(row), status });
     } catch (err) {
       parentPort!.postMessage({ pairId: makePairId(row), status: 'error', error: String(err) });
@@ -285,6 +292,7 @@ async function main(): Promise<void> {
   const csvArg       = get('--csv');
   const dataDirArg   = get('--data-dir');
   const resultDirArg = get('--result-dir');
+  const force        = args.includes('--force');
 
   const dataDir   = dataDirArg   ? path.resolve(PROJECT_ROOT, dataDirArg)   : path.join(PROJECT_ROOT, 'data');
   const resultDir = resultDirArg ? path.resolve(PROJECT_ROOT, resultDirArg) : path.join(PROJECT_ROOT, 'result');
@@ -318,12 +326,12 @@ async function main(): Promise<void> {
   let done = 0, errored = 0, total = 0;
   const start = Date.now();
 
-  const pool = new WorkerPool<{ row: CsvRow; runsN: number; dataDir: string }, { pairId: string; status: string }>(
+  const pool = new WorkerPool<{ row: CsvRow; runsN: number; dataDir: string; force?: boolean }, { pairId: string; status: string }>(
     __filename, concurrency,
   );
 
   await Promise.all(rows.map(row =>
-    pool.submit({ row, runsN, dataDir }).then(result => {
+    pool.submit({ row, runsN, dataDir, force }).then(result => {
       total++;
       if (result.status !== 'error') done++; else errored++;
       if (total % 50 === 0 || total === rows.length) {

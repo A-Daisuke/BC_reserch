@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'child_process';
 import {
   ulpDist,
   extractNumber,
@@ -7,7 +8,15 @@ import {
   classifyBreakageLayer,
   isSignificantlySlower,
   diffFuncTimings,
+  buildFilteredTestCmd,
+  installLibraryVersion,
+  type TestFramework,
 } from '../src/dynamic';
+
+vi.mock('child_process', () => ({
+  spawnSync: vi.fn().mockReturnValue({ status: 0, stdout: Buffer.from(''), stderr: Buffer.from('') }),
+  execSync: vi.fn().mockReturnValue(''),
+}));
 
 // ---- ulpDist ----
 
@@ -245,7 +254,7 @@ function makeStats(
   failed: number,
   opts: {
     timedOut?: boolean;
-    failureKind?: 'Timeout' | 'OOM' | 'AssertionError' | 'Other';
+    failureKind?: 'Timeout' | 'OOM' | 'AssertionError' | 'ToolError' | 'Other';
   } = {},
 ) {
   return {
@@ -304,9 +313,11 @@ describe('classifyBreakageLayer', () => {
     expect(classifyBreakageLayer(makeStats(5, 0), makeStats(0, 1), comparisons, [])).toBe('layer3-precision');
   });
 
-  it('退行 + 有意に遅い → layer3-time', () => {
+  // 問題3修正: タイミングデータは layer3-time 判定に使わない
+  // （エラーで最後まで回せなかったテストの実行速度が誤って layer3-time になるのを防ぐ）
+  it('退行 + 有意に遅い + タイムアウトなし → layer3-time にならず unknown', () => {
     const timingDiff = [{ name: 'fn', oldMedianMs: 1, newMedianMs: 10, count: 5, ratioNewOld: 10, lowConfidence: false }];
-    expect(classifyBreakageLayer(makeStats(5, 0), makeStats(0, 1), [], timingDiff)).toBe('layer3-time');
+    expect(classifyBreakageLayer(makeStats(5, 0), makeStats(0, 1), [], timingDiff)).toBe('unknown');
   });
 
   it('退行 + 比較なし + 時間変化なし → unknown', () => {
@@ -341,6 +352,26 @@ describe('classifyBreakageLayer', () => {
   it('passed=0 / failed=0 の old → oldPassed=true（failed==0）', () => {
     // 辺境: テスト出力なし、両方 failed=0 → none
     expect(classifyBreakageLayer(makeStats(0, 0), makeStats(0, 0), [], [])).toBe('none');
+  });
+
+  // 問題3追加検証: エラーで完走できなかった場合も layer3-time に流れない
+  it('ToolError → tool-error (layer3-time でない)', () => {
+    expect(classifyBreakageLayer(
+      makeStats(5, 0), makeStats(0, 1, { failureKind: 'ToolError' }), [], [],
+    )).toBe('tool-error');
+  });
+
+  it('Other エラー + different なし → runtime-error (layer3-time でない)', () => {
+    expect(classifyBreakageLayer(
+      makeStats(5, 0), makeStats(0, 1, { failureKind: 'Other' }), [], [],
+    )).toBe('runtime-error');
+  });
+
+  it('Other エラー + different あり → layer2（戻り値差を優先）', () => {
+    const comparisons = [{ funcName: 'fn', args: [], oldResult: 'a', newResult: 'b', comparison: 'different' as const }];
+    expect(classifyBreakageLayer(
+      makeStats(5, 0), makeStats(0, 1, { failureKind: 'Other' }), comparisons, [],
+    )).toBe('layer2');
   });
 });
 
@@ -438,5 +469,88 @@ describe('diffFuncTimings', () => {
   it('count は新旧の max を使用', () => {
     const result = diffFuncTimings([ts('fn', 3, 1)], [ts('fn', 7, 2)]);
     expect(result[0].count).toBe(7);
+  });
+});
+
+// ---- buildFilteredTestCmd (問題1: 使用関数のみのテスト実行) ----
+
+describe('buildFilteredTestCmd', () => {
+  it('testNames が空の場合は元のコマンドをそのまま返す', () => {
+    expect(buildFilteredTestCmd('npm test', 'jest', new Set())).toBe('npm test');
+  });
+
+  it('jest: --testNamePattern を追加', () => {
+    const result = buildFilteredTestCmd('jest', 'jest', new Set(['foo test']));
+    expect(result).toContain('--testNamePattern=');
+    expect(result).toContain('foo test');
+  });
+
+  it('mocha: --grep を追加', () => {
+    const result = buildFilteredTestCmd('mocha', 'mocha', new Set(['my test']));
+    expect(result).toContain('--grep');
+    expect(result).toContain('my test');
+  });
+
+  it('vitest: --testNamePattern を追加', () => {
+    const result = buildFilteredTestCmd('npx vitest run', 'vitest', new Set(['suite > case']));
+    expect(result).toContain('--testNamePattern=');
+    expect(result).toContain('suite');
+  });
+
+  // 問題1修正の核心: unknown フレームワークでは名前フィルタをかけず元のコマンドに戻す
+  it('unknown フレームワーク: フィルタせず元のコマンドを返す（全テストへフォールバック）', () => {
+    const result = buildFilteredTestCmd('npm test', 'unknown', new Set(['fn test']));
+    expect(result).toBe('npm test');
+  });
+
+  it('複数のテスト名を OR パターンに結合', () => {
+    const result = buildFilteredTestCmd('jest', 'jest', new Set(['test A', 'test B']));
+    expect(result).toContain('test A');
+    expect(result).toContain('test B');
+    expect(result).toContain('|');
+  });
+
+  it('正規表現メタ文字をエスケープする', () => {
+    const result = buildFilteredTestCmd('jest', 'jest', new Set(['fn(x)']));
+    // JSON.stringify が \ を \\ にするため出力文字列中では \\( になる
+    expect(result).toContain('fn\\\\(x\\\\)');
+  });
+});
+
+// ---- installLibraryVersion (問題2: 依存込みインストール) ----
+
+const mockedSpawnSync = vi.mocked(spawnSync);
+
+describe('installLibraryVersion', () => {
+  beforeEach(() => {
+    mockedSpawnSync.mockReturnValue({ status: 0, stdout: Buffer.from(''), stderr: Buffer.from(''), pid: 0, output: [], signal: null, error: undefined } as ReturnType<typeof spawnSync>);
+  });
+
+  afterEach(() => {
+    mockedSpawnSync.mockClear();
+  });
+
+  it('npm install {pkg}@{version} --no-save ... を spawnSync で呼び出す', () => {
+    installLibraryVersion('/tmp/client', 'lodash', '4.17.21');
+    expect(mockedSpawnSync).toHaveBeenCalledWith(
+      'npm',
+      expect.arrayContaining(['install', 'lodash@4.17.21', '--no-save']),
+      expect.objectContaining({ cwd: '/tmp/client' }),
+    );
+  });
+
+  it('--prefer-offline --no-audit --no-fund --legacy-peer-deps を含む', () => {
+    installLibraryVersion('/tmp/client', 'lodash', '4.0.0');
+    const args = mockedSpawnSync.mock.calls[0][1] as string[];
+    expect(args).toContain('--prefer-offline');
+    expect(args).toContain('--no-audit');
+    expect(args).toContain('--no-fund');
+    expect(args).toContain('--legacy-peer-deps');
+  });
+
+  it('npm install が非ゼロ終了した場合はエラーをスロー', () => {
+    mockedSpawnSync.mockReturnValue({ status: 1, stdout: Buffer.from(''), stderr: Buffer.from('ERESOLVE'), pid: 0, output: [], signal: null, error: undefined } as ReturnType<typeof spawnSync>);
+    expect(() => installLibraryVersion('/tmp/client', 'lodash', '4.0.0')).toThrow(/npm install.*failed/);
+
   });
 });
